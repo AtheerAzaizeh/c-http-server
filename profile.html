@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Profile</title>
+    <link rel="stylesheet" href="styles.css">
+    <style>
+        body {
+            background-image: url('lion_awake.jpg');
+            background-size: cover;
+            background-position: center;
+            background-attachment: fixed;
+            font-family: Arial, sans-serif;
+        }
+        .profile-container {
+            background: rgba(255, 255, 255, 0.7);
+            width: 400px;
+            padding: 20px;
+            margin: 50px auto;
+            border-radius: 10px;
+            text-align: center;
+            box-shadow: 0 0 10px rgba(0, 0, 0, 0.3);
+        }
+    </style>
+</head>
+<body>
+    <div class="profile-container">
+        <h2>Your Profile</h2>
+        <form action="/update_profile" method="POST">
+            <label>Username:</label>
+            <input type="text" name="username" readonly value="{username}"><br>
+            <label>Your Bio:</label>
+            <textarea name="bio">{bio}</textarea><br>
+            <input type="submit" value="Save">
+        </form>
+        <form action="/logout" method="GET">
+            <input type="submit" value="Logout">
+        </form>
+    </div>
+</body>
+</html>
