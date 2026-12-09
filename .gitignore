@@ -1,0 +1,6 @@
+server
+*.o
+data/
+.DS_Store
+.vscode/
+server.log

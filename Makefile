@@ -1,20 +1,23 @@
+CC     ?= gcc
+CFLAGS ?= -Wall -Wextra -O2
+LDLIBS  = -lcrypt
+OBJS    = main.o httpd.o router.o http_protocol.o
+
 all: server
 
+server: $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+%.o: %.c httpd.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+run: server
+	./server 8005
+
+test: server
+	./test.sh
+
 clean:
-	@rm -rf *.o
-	@rm -rf server
+	rm -f *.o server
 
-server: main.o httpd.o router.o http_protocol.o
-	gcc -o server main.o httpd.o router.o http_protocol.o
-
-main.o: main.c httpd.h
-	gcc -c -o main.o main.c
-
-httpd.o: httpd.c httpd.h
-	gcc -c -o httpd.o httpd.c 
-
-router.o: router.c httpd.h
-	gcc -c -o router.o router.c
-
-http_protocol.o: http_protocol.c httpd.h
-	gcc -c -o http_protocol.o http_protocol.c
+.PHONY: all run test clean
