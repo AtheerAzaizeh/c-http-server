@@ -1,158 +1,180 @@
 #include "httpd.h"
-#include <stdio.h>
-#include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/types.h>
-#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <fcntl.h>
 #include <signal.h>
 
-#define CONNMAX 1000
+#define REQUEST_MAX 65536   // largest request accepted (headers + body)
+#define RECV_TIMEOUT 10     // seconds a client may take to send its request
 
+static int listenfd;
+static void start_server(const char *port);
+static void respond(int clientfd);
 
-static int listenfd, clients[CONNMAX],clientfd;
-static void error(char *);
-static void startServer(const char *);
-static void respond(int);
-
-
-
-
-void serve_forever(const char *PORT)
+void serve_forever(const char *port)
 {
     struct sockaddr_in clientaddr;
     socklen_t addrlen;
-    char c;    
-    
-    int slot=0;
-    
+
     printf(
             "Server started %shttp://127.0.0.1:%s%s\n",
-            "\033[92m",PORT,"\033[0m"
+            "\033[92m", port, "\033[0m"
             );
+    // Flush now: a forked child inherits unflushed output and would send it to its client
+    fflush(stdout);
 
-    // Setting all elements to -1: signifies there is no client connected
-    int i;
-    for (i=0; i<CONNMAX; i++)
-        clients[i]=-1;
-    startServer(PORT);
-    
-    // Ignore SIGCHLD to avoid zombie threads
-    signal(SIGCHLD,SIG_IGN);
+    start_server(port);
 
-    // ACCEPT connections
+    // Ignore SIGCHLD to avoid zombie processes
+    signal(SIGCHLD, SIG_IGN);
+
+    // ACCEPT connections: one child process per connection
     while (1)
     {
         addrlen = sizeof(clientaddr);
-        clients[slot] = accept (listenfd, (struct sockaddr *) &clientaddr, &addrlen);
-
-        if (clients[slot]<0)
+        int clientfd = accept(listenfd, (struct sockaddr *) &clientaddr, &addrlen);
+        if (clientfd < 0)
         {
             perror("accept() error");
-        }
-        else
-        {
-            if ( fork()==0 )
-            {
-                respond(slot);
-                exit(0);
-            }
+            continue;
         }
 
-        while (clients[slot]!=-1) slot = (slot+1)%CONNMAX;
+        pid_t pid = fork();
+        if (pid == 0)
+        {
+            close(listenfd);
+            respond(clientfd);
+            exit(0);
+        }
+        if (pid < 0)
+            perror("fork() error");
+
+        // The child owns the connection; the parent closes its copy so it does not leak
+        close(clientfd);
     }
 }
 
 //start server
-void startServer(const char *port)
+static void start_server(const char *port)
 {
     struct addrinfo hints, *res, *p;
 
     // getaddrinfo for host
-    memset (&hints, 0, sizeof(hints));
+    memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
-    if (getaddrinfo( NULL, port, &hints, &res) != 0)
+    if (getaddrinfo(NULL, port, &hints, &res) != 0)
     {
-        perror ("getaddrinfo() error");
+        perror("getaddrinfo() error");
         exit(1);
     }
     // socket and bind
-    for (p = res; p!=NULL; p=p->ai_next)
+    for (p = res; p != NULL; p = p->ai_next)
     {
         int option = 1;
-        listenfd = socket (p->ai_family, p->ai_socktype, 0);
-        setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option));
+        listenfd = socket(p->ai_family, p->ai_socktype, 0);
         if (listenfd == -1) continue;
+        setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option));
         if (bind(listenfd, p->ai_addr, p->ai_addrlen) == 0) break;
+        close(listenfd);
     }
-    if (p==NULL)
+    if (p == NULL)
     {
-        perror ("socket() or bind()");
+        perror("socket() or bind()");
         exit(1);
     }
 
     freeaddrinfo(res);
 
     // listen for incoming connections
-    if ( listen (listenfd, 1000000) != 0 )
+    if (listen(listenfd, SOMAXCONN) != 0)
     {
         perror("listen() error");
         exit(1);
     }
 }
 
-
-static char *buf;
+// Value of the Content-Length header between start and end (0 if absent)
+static long header_content_length(const char *start, const char *end)
+{
+    for (const char *p = start; p && p < end; )
+    {
+        if (strncasecmp(p, "Content-Length:", 15) == 0)
+        {
+            long v = strtol(p + 15, NULL, 10);
+            return v > 0 ? v : 0;
+        }
+        p = strstr(p, "\r\n");
+        if (p) p += 2;
+    }
+    return 0;
+}
 
 //client connection
-void respond(int n)
+static void respond(int clientfd)
 {
+    char *buf = malloc(REQUEST_MAX + 1);
+    if (!buf)
+    {
+        close(clientfd);
+        return;
+    }
 
-    	int rcvd, fd, bytes_read;
-    	char *ptr;
+    struct timeval tv = { RECV_TIMEOUT, 0 };
+    setsockopt(clientfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    	buf = malloc(65535);
-    	rcvd=recv(clients[n], buf, 65535, 0);
-    
-    	if (rcvd<0)    // receive error
-        	fprintf(stderr,("recv() error\n"));
-    	else if (rcvd==0)    // receive socket closed
-        	fprintf(stderr,"Client disconnected unexpectedly.\n");
-    	else  //message received
-        	 analyze_http(buf ,rcvd);
+    // Read until the headers and the whole body (Content-Length) have arrived
+    int total = 0;
+    long expected = -1;
+    while (total < REQUEST_MAX)
+    {
+        int n = recv(clientfd, buf + total, REQUEST_MAX - total, 0);
+        if (n <= 0) break;
+        total += n;
+        buf[total] = '\0';
 
-	 // bind clientfd to stdout, making it easier to write
-        clientfd = clients[n];
+        if (expected < 0)
+        {
+            char *end = strstr(buf, "\r\n\r\n");
+            if (end) expected = (end - buf) + 4 + header_content_length(buf, end);
+        }
+        if (expected >= 0 && total >= expected) break;
+    }
+    buf[total] = '\0';
+
+    if (total == 0)
+    {
+        fprintf(stderr, "Client disconnected without sending a request.\n");
+    }
+    else if (analyze_http(buf, total) != 0)
+    {
+        const char *bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nBad request.\r\n";
+        send(clientfd, bad, strlen(bad), 0);
+    }
+    else
+    {
+        // bind clientfd to stdout, making it easier to write
         dup2(clientfd, STDOUT_FILENO);
         close(clientfd);
 
         // call router
         route();
 
-      // tidy up
+        // tidy up
         fflush(stdout);
         shutdown(STDOUT_FILENO, SHUT_WR);
         close(STDOUT_FILENO);
-
-    	//Closing SOCKET
-    	shutdown(clientfd, SHUT_RDWR);         //All further send and recieve operations are DISABLED...
-    	close(clientfd);
-    	clients[n]=-1;
-}
-void handle_client(int client_socket) {
-    char buffer[4096];
-    int bytes_read = read(client_socket, buffer, sizeof(buffer) - 1);
-    if (bytes_read > 0) {
-        buffer[bytes_read] = '\0';
-        analyze_http(buffer, bytes_read);
-        route();
+        free(buf);
+        return;
     }
-    close(client_socket);
+
+    shutdown(clientfd, SHUT_RDWR);
+    close(clientfd);
+    free(buf);
 }

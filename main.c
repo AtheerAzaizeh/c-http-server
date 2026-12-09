@@ -1,10 +1,10 @@
+#include <stdlib.h>
 #include "httpd.h"
 
-
-
-int main(int c, char** v)
+// Usage: ./server [port]   (default: $PORT, then 8005)
+int main(int argc, char **argv)
 {
-    serve_forever("8005" , route);
+    const char *port = argc > 1 ? argv[1] : getenv("PORT");
+    serve_forever(port && *port ? port : "8005");
     return 0;
 }
-
